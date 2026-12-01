@@ -1123,8 +1123,68 @@ def test_random_repeated_gdal_ops_multi_subtiles():
         print("Done", n)
         # break
 
+
+def test_find_unlisted_contributors():
+    from nbs.bruty.world_raster_database import find_unlisted_contributors
+    sqlite_tiles = {1: [(0, 0), (0, 1)], 2: [(0, 0)], 3: []}
+    disk = {(0, 0): {"1", "2"},  # matches sqlite
+            (0, 1): {"1", "2.0"},  # 2 is in sqlite but doesn't list (0, 1), id formatted like the history stores it
+            (5, 5): {"9"},  # 9 is not in sqlite at all (a removal that missed this subtile)
+            }
+    assert find_unlisted_contributors(sqlite_tiles, disk) == {(0, 1): [2], (5, 5): [9]}
+    # nothing on disk that sqlite doesn't know about
+    assert find_unlisted_contributors(sqlite_tiles, {(0, 0): ["1", "2"]}) == {}
+    # numpy ints from the tile index calculations should match plain ints
+    assert find_unlisted_contributors({4: [(numpy.int64(3), numpy.int64(7))]}, {(3, 7): ["4"]}) == {}
+
+
+def test_remove_orphaned_contributors():
+    """ Simulate the two ways data can be left behind by a removal and make sure validate finds them
+    and remove_orphaned_contributors cleans them up.
+      - contributor 5 deleted from the sqlite included table but its data left in the subtile
+      - contributor 4 still in sqlite but its sqlite tile list no longer includes the subtile its data is in
+    """
+    # contributors 3 and 6 in this db were inserted from memory arrays (no file) so they can't be reinserted
+    # test_remove_survey already leaves #6 in sqlite with no data (contributor_missing) since its reinsert was skipped,
+    # and rebuilding the subtile below will do the same to #3.  So only check the things remove_orphaned_contributors is responsible for.
+    memory_only = {3, 6}
+    test_remove_survey()
+    db = WorldDatabase.open(custom_scoring_dir)
+    tile_missing, tile_extra, contributor_missing, contributor_extra = db.validate()
+    assert not contributor_extra  # nothing orphaned to start with
+
+    tx, ty = db.db.get_tiles_indices(0, 0, 0, 0)[0]
+    tile_xy = (int(tx), int(ty))
+    del db.included_ids[5]
+    rec4 = db.included_ids[4]
+    rec4.tiles = [t for t in rec4.tiles if (int(t[0]), int(t[1])) != tile_xy]
+    db.included_ids[4] = rec4
+
+    tile_missing, tile_extra, contributor_missing, contributor_extra = db.validate()
+    assert contributor_extra == {tile_xy: [4, 5]}
+
+    repaired = db.remove_orphaned_contributors(compare_callback=custom_scoring)
+    assert repaired == {tile_xy}
+    tile_missing, tile_extra, contributor_missing, contributor_extra = db.validate()
+    assert not contributor_extra
+    assert not tile_missing and not tile_extra  # the rebuilt subtile is internally consistent
+    # anything sqlite lists that isn't in the subtile should only be the memory-only surveys that can't be rebuilt
+    assert set(contributor_missing.get(tile_xy, [])).issubset(memory_only)
+    arr = db.db.get_tile_history_by_index(tx, ty)[-1].get_arrays()
+    for contrib in (4, 5):
+        assert not numpy.any(arr[LayersEnum.CONTRIBUTOR] == contributor_int_to_float(contrib))
+    # contributor 1 came from a file and is still listed in sqlite, so the rebuild should have put it back
+    assert numpy.any(arr[LayersEnum.CONTRIBUTOR] == contributor_int_to_float(1))
+    # nothing left to do on a second call
+    assert db.remove_orphaned_contributors(compare_callback=custom_scoring) == set()
+
+
+
+
 if __name__ == "__main__":
-    test_random_repeated_gdal_ops_multi_subtiles()
+    test_find_unlisted_contributors()
+    print("Test find unlisted contributors passed")
+    # test_random_repeated_gdal_ops_multi_subtiles()
     # test_export_custom_scoring()
     # test_remove_survey()
     # test_fast_export()
