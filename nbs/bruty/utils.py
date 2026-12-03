@@ -1,4 +1,5 @@
 import os
+import stat
 import subprocess
 import pathlib
 import sys
@@ -1134,7 +1135,12 @@ def remove_file(pth: (str, pathlib.Path), allow_permission_fail: bool = False, l
         ok_except = (FileNotFoundError,)
     success = False
     try:
-        os.remove(pth)
+        try:
+            os.remove(pth)
+        except PermissionError:
+            # Add write permission (clears the Windows Read-Only flag) and retry
+            os.chmod(pth, stat.S_IWRITE)
+            os.remove(pth)
         success = True
     except ok_except as ex:
         if isinstance(ex, FileNotFoundError):
