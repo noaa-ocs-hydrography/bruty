@@ -28,7 +28,7 @@ try:
 except ModuleNotFoundError:
     fiona = None
 
-from osgeo import gdal, ogr  # , osr
+from osgeo import gdal, ogr, osr  # , osr
 
 from HSTB.drivers import bag
 from nbs_utils.points_utils import mmap_from_npz, iterate_points_file
@@ -41,7 +41,7 @@ from nbs.bruty.abstract import VABC  # , abstractmethod
 from nbs.bruty.tile_calculations import TMSTilesMercator, GoogleTilesMercator, GoogleTilesLatLon, UTMTiles, LatLonTiles, TilingScheme, \
     ExactUTMTiles, ExactTilingScheme
 from nbs.bruty import morton
-from nbs.bruty.exceptions import BrutyFormatError, BrutyMissingScoreError, BrutyUnkownCRS, BrutyError
+from nbs.bruty.exceptions import BrutyFormatError, BrutyMissingScoreError, BrutyUnkownCRS, BrutyError, BrutyGeographicCRS
 from nbs.configs import get_logger, set_file_logging, make_family_of_logs, close_logs  # , iter_configs, log_config, parse_multiple_values
 from nbs.debugging import get_call_logger, log_calls, get_dbg_log_path
 
@@ -936,6 +936,19 @@ class TMSMercatorTileBackend(WorldTilesBackend):
         super().__init__(tile_scheme, history_class, storage_class, data_class, data_path, log_level=log_level)
 
 
+def is_geographic_crs(epsg_or_wkt):
+    """ True if the crs (an epsg code or wkt string, as returned by get_epsg_or_wkt) is geographic (lat/lon degrees).
+    Returns False if the crs can't be parsed so unknown crs are left to the existing error handling. """
+    if epsg_or_wkt is None:
+        return False
+    srs = osr.SpatialReference()
+    if str(epsg_or_wkt).strip().isdigit():
+        err = srs.ImportFromEPSG(int(epsg_or_wkt))
+    else:
+        err = srs.ImportFromWkt(str(epsg_or_wkt))
+    return err == 0 and bool(srs.IsGeographic())
+
+
 def poly_from_pts(area_of_interest, transformer=None):
     """ Pass a list or array of points in order to create a polygon OR two points representing two corners of a rectangle.
     returns an ogr.Geometry
@@ -1463,7 +1476,7 @@ class WorldDatabase(VABC):
                 raise ValueError("Filename ends in csar which needs to be eported to a different format first")
         return data_modified
 
-    def _get_transformer(self, srs, override_epsg, path_to_survey_data, inv=False):
+    def _get_transformer(self, srs, override_epsg, path_to_survey_data, inv=False, refuse_geographic=False):
         try:
             epsg = get_epsg_or_wkt(srs)
         except Exception as e:
@@ -1476,6 +1489,11 @@ class WorldDatabase(VABC):
             if str(epsg) != str(override_epsg):
                 self.db.LOGGER.warning(f"override {epsg} with {override_epsg} in {path_to_survey_data}")
                 epsg = override_epsg
+
+        # geographic survey data refused for new inserts, needs to be delivered projected. raise here happens before any
+        # tiles are locked or anything is written, and combine.py records a bruty error as a failed insert.
+        if refuse_geographic and is_geographic_crs(epsg):
+            raise BrutyGeographicCRS(f"{path_to_survey_data} is in a geographic crs ({epsg}) which is not accepted, database is in epsg {self.db.epsg}")
         # fixme - do coordinate transforms correctly
         if inv:
             transformer = get_crs_transformer(self.db.epsg, epsg)
@@ -2245,8 +2263,11 @@ class WorldDatabase(VABC):
         if not isinstance(vr, bag.VRBag):
             vr = bag.VRBag(vr, mode='r')
         self.db.LOGGER.debug(f"insert VR bag {vr.filename}")
-
-        crs_transformer = self._get_transformer(vr.srs, override_epsg, vr.filename)
+        # force=False is new survey coming from combine.py
+        # force=True is survey that's already in the db being put back during removal or repair.
+        # refuse geographic data on new inserts (force=False)
+        # but allow reinserts (force=True) of surveys already in the db
+        crs_transformer = self._get_transformer(vr.srs, override_epsg, vr.filename, refuse_geographic=not force)
 
         # adjust for the VR returning center of supercells and not the edge.
         supercell_half_x = vr.cell_size_x / 2.0
@@ -2272,7 +2293,10 @@ class WorldDatabase(VABC):
             limit_to_tiles = self.limit_tiles_based_on_aoi(limit_to_tiles)
             data_modified = True
             # @todo adjust tile_list for area_of_interest
-            tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
+            # use the bounds transformed into the database crs, x1,y1,x2,y2 are in the survey's crs (vlab #161775)
+            minx, maxx, miny, maxy = bounds.GetEnvelope()
+            tile_list = self.db.get_tiles_indices(minx, miny, maxx, maxy)
+            #previously tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
             with AreaLock(tile_list, EXCLUSIVE | NON_BLOCKING, self.db.get_history_path_by_index) as lock:
                 if needs_processing:
                     self.start_survey_insertion(vr.filename, tile_list, contrib_id, transaction_id)
@@ -2425,7 +2449,9 @@ class WorldDatabase(VABC):
         else:
             data_modified = True
             limit_to_tiles = self.limit_tiles_based_on_aoi(limit_to_tiles)
-            tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
+            minx, maxx, miny, maxy = bounds.GetEnvelope()
+            tile_list = self.db.get_tiles_indices(minx, miny, maxx, maxy)
+            # previously tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
             with AreaLock(tile_list, EXCLUSIVE | NON_BLOCKING, self.db.get_history_path_by_index) as lock:
                 if needs_processing:
                     self.start_survey_insertion(path_to_survey_data, tile_list, contrib_id, transaction_id)
@@ -2931,6 +2957,14 @@ class WorldDatabase(VABC):
         except KeyError:
             rec = self.included_ids[contributor]
         path_to_file, tile_list = rec.survey_path, rec.tiles
+        # older raster/vr inserts recorded started tiles in the survey's crs instead of the db crs (vlab #161775),
+        # so also use the tiles the data was actually written to (included) to make sure every affected tile is cleared.
+        try:
+            included_tiles = self.included_ids[contributor].tiles
+        except KeyError:
+            included_tiles = []
+        tile_list = sorted({(int(tx), int(ty)) for tx, ty in list(tile_list) + list(included_tiles)})
+
         self.db.LOGGER.debug(f"Trying to remove contributor {contributor} - try lock for:")
         self.db.LOGGER.debug(f"  path to file was {path_to_file} in tiles {tile_list}")
         # 1a) Lock all the tiles for write access
