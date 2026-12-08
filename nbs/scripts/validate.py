@@ -43,7 +43,7 @@ def main(config):
                 if errors is not None and any(errors):
                     LOGGER.warning(f"{tile_info.combine.data_location}:\n  last insert finished without errors: {not errors[4]}\n"
                                    f"  reinserts_remain: {errors[0]}\n  tile_missing: {errors[1]}\n"
-                                   f"  tile_extra: {errors[2]}\n  contributor_missing:{errors[3]}")
+                                   f"  tile_extra: {errors[2]}\n  contributor_missing:{errors[3]}\n  contributor_extra:{errors[5]}")
         ret = SUCCEEDED
     except Exception as e:
         traceback.print_exc()

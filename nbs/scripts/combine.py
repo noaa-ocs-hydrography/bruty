@@ -513,7 +513,7 @@ def perform_qc_checks(tile_info, conn_info, nav_flag_value, repair=True, check_l
     Returns
     -------
     errors
-        tuple of (reinserts_remain, tile_missing, tile_extra, contributor_missing, last_insert_unfinished)
+        tuple of (reinserts_remain, tile_missing, tile_extra, contributor_missing, last_insert_unfinished, contributor_extra)
 
     """
     try:
@@ -588,7 +588,7 @@ def perform_qc_checks(tile_info, conn_info, nav_flag_value, repair=True, check_l
                 transaction.user_quit = 0
                 trans_id = db.transaction_groups.add_oid_record(transaction)  # ("CLEAN", datetime.now(), os.getpid(), 0, 0))
 
-                if not (tile_missing or tile_extra or contributor_missing or reinserts_remain):
+                if not (tile_missing or tile_extra or contributor_missing or contributor_extra or reinserts_remain):
                     LOGGER.info("consistency checks ok")
                     db.transaction_groups.set_finished(trans_id)
                 else:
@@ -596,10 +596,19 @@ def perform_qc_checks(tile_info, conn_info, nav_flag_value, repair=True, check_l
                     from email.message import EmailMessage
 
                     msg = EmailMessage()
-                    msg['Subject'] = rf"Validation Error found {tile_info.combine.data_location}"
+
+                    subject = rf"Validation Error found {tile_info.combine.data_location}"
+                    if contributor_extra:
+                        subject += " - data left from removed surveys"
+                    msg['Subject'] = subject
                     msg['From'] = "barry.gallagher@noaa.gov"
                     msg['To'] = "barry.gallagher@noaa.gov,barry.gallagher@gmail.com"
-                    msg.set_content(f"{get_dbg_log_path()}\n\ntile_missing\n{tile_missing}\n\ntile_extra\n{tile_extra}\n\ncontributor_missing\n{contributor_missing}\n\nreinserts_remain\n{reinserts_remain}")
+                    msg.set_content(
+                        f"{get_dbg_log_path()}\n\ntile_missing\n{tile_missing}\n\ntile_extra\n{tile_extra}\n\ncontributor_missing\n{contributor_missing}\n\n"
+                        f"contributor_extra (data in subtiles the sqlite db doesn't list for that survey - most likely an incomplete removal)\n{contributor_extra}\n\n"
+                        f"reinserts_remain\n{reinserts_remain}\n\n"
+                        f"An automatic repair will be attempted if the tile is not locked (rebuilding the listed subtiles), see the log for the result.")
+                    #msg.set_content(f"{get_dbg_log_path()}\n\ntile_missing\n{tile_missing}\n\ntile_extra\n{tile_extra}\n\ncontributor_missing\n{contributor_missing}\n\nreinserts_remain\n{reinserts_remain}")
 
                     server = smtplib.SMTP('smtp.google.com', port=25)
                     server.set_debuglevel(1)
@@ -630,22 +639,28 @@ def perform_qc_checks(tile_info, conn_info, nav_flag_value, repair=True, check_l
                         tx_ty = set(contributor_missing.keys())
                         tx_ty.update(tile_missing.keys())
                         tx_ty.update(tile_extra.keys())
+                        #added contributor_extra
+                        tx_ty.update(contributor_extra.keys())
                         if tx_ty:
+                            if contributor_extra:
+                                LOGGER.warning(f"Rebuilding subtiles to remove data left from removed surveys\n{contributor_extra}")
                             db.repair_subtiles(tx_ty, compare_callback=comp)
                             db.transaction_groups.set_modified(trans_id)
                             tile_missing, tile_extra, contributor_missing, contributor_extra = db.validate()
                             LOGGER.info(f"Tried to repair existing subtiles issues by removal and reinsert\n{tx_ty}")
+                            if contributor_extra:
+                                LOGGER.error(f"Repair did not remove all data left from removed surveys\n{contributor_extra}")
                         else:
                             LOGGER.info(f"Calling cleanup resolved subtile issues")
                         if world_raster_database.NO_LOCK:
                             if unlock:
                                 tile_info.release_lock()
                         reinserts_remain = len(db.reinserts.unfinished_records()) > 0
-                        if not any([reinserts_remain, tile_missing, tile_extra, contributor_missing, last_insert_unfinished]):
+                        if not any([reinserts_remain, tile_missing, tile_extra, contributor_missing, last_insert_unfinished, contributor_extra]):
                             db.transaction_groups.set_finished(trans_id)
 
             LOGGER.info("*** Finished checks")
-            errors = reinserts_remain, tile_missing, tile_extra, contributor_missing, last_insert_unfinished
+            errors = reinserts_remain, tile_missing, tile_extra, contributor_missing, last_insert_unfinished, contributor_extra
             if not any(errors):
                 code = SUCCEEDED
             else:
