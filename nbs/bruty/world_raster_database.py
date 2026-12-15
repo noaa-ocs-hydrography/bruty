@@ -2432,7 +2432,7 @@ class WorldDatabase(VABC):
         drv = ds.GetDriver()
         driver_name = drv.ShortName
         geotransform = ds.GetGeoTransform()
-        crs_transformer = self._get_transformer(ds.GetSpatialRef(), override_epsg, path_to_survey_data)
+        crs_transformer = self._get_transformer(ds.GetSpatialRef(), override_epsg, path_to_survey_data, refuse_geographic=not force)
 
         x1, y1 = affine_center(0, 0, *geotransform)
         x2, y2 = affine_center(ds.RasterYSize, ds.RasterXSize, *geotransform)
