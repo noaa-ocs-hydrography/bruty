@@ -28,7 +28,7 @@ try:
 except ModuleNotFoundError:
     fiona = None
 
-from osgeo import gdal, ogr  # , osr
+from osgeo import gdal, ogr, osr  # , osr
 
 from HSTB.drivers import bag
 from nbs_utils.points_utils import mmap_from_npz, iterate_points_file
@@ -41,7 +41,7 @@ from nbs.bruty.abstract import VABC  # , abstractmethod
 from nbs.bruty.tile_calculations import TMSTilesMercator, GoogleTilesMercator, GoogleTilesLatLon, UTMTiles, LatLonTiles, TilingScheme, \
     ExactUTMTiles, ExactTilingScheme
 from nbs.bruty import morton
-from nbs.bruty.exceptions import BrutyFormatError, BrutyMissingScoreError, BrutyUnkownCRS, BrutyError
+from nbs.bruty.exceptions import BrutyFormatError, BrutyMissingScoreError, BrutyUnkownCRS, BrutyError, BrutyGeographicCRS
 from nbs.configs import get_logger, set_file_logging, make_family_of_logs, close_logs  # , iter_configs, log_config, parse_multiple_values
 from nbs.debugging import get_call_logger, log_calls, get_dbg_log_path
 
@@ -936,6 +936,19 @@ class TMSMercatorTileBackend(WorldTilesBackend):
         super().__init__(tile_scheme, history_class, storage_class, data_class, data_path, log_level=log_level)
 
 
+def is_geographic_crs(epsg_or_wkt):
+    """ True if the crs (an epsg code or wkt string, as returned by get_epsg_or_wkt) is geographic (lat/lon degrees).
+    Returns False if the crs can't be parsed so unknown crs are left to the existing error handling. """
+    if epsg_or_wkt is None:
+        return False
+    srs = osr.SpatialReference()
+    if str(epsg_or_wkt).strip().isdigit():
+        err = srs.ImportFromEPSG(int(epsg_or_wkt))
+    else:
+        err = srs.ImportFromWkt(str(epsg_or_wkt))
+    return err == 0 and bool(srs.IsGeographic())
+
+
 def poly_from_pts(area_of_interest, transformer=None):
     """ Pass a list or array of points in order to create a polygon OR two points representing two corners of a rectangle.
     returns an ogr.Geometry
@@ -964,6 +977,41 @@ def poly_from_pts(area_of_interest, transformer=None):
     geom = ogr.Geometry(ogr.wkbPolygon)
     geom.AddGeometry(ring)
     return geom
+
+
+def _contrib_key(contrib):
+    """ normalize a contributor id from json (str), the history ('171027115' or '171027115.0') or sqlite (int) to an int. """
+    return int(float(contrib))
+
+
+def find_unlisted_contributors(sqlite_tiles, disk_contributors):
+    """ Find contributor data on disk that the sqlite database does not account for.
+
+    this is the "extra" half of the symmetric difference between the sqlite included list and the subtile directories
+    a contributor is unlisted in a subtile if it has data there but either
+      - it is not in the sqlite included table at all (e.g. a remove deleted the sqlite record but missed the subtile), or
+      - it is in the sqlite included table but that subtile is not in its list of tiles.
+
+    parameters
+    ----------
+    sqlite_tiles
+        dict of {int contributor: iterable of (tx, ty)} from the sqlite included table
+    disk_contributors
+        dict of {(tx, ty): iterable of contributors} found in each subtile directory (metadata.json and/or history files)
+
+    returns
+    -------
+    dict
+        {(tx, ty): sorted list of int contributors that have data in that subtile but are not listed there by sqlite}
+    """
+    listed = {_contrib_key(c): {(int(tx), int(ty)) for tx, ty in tiles} for c, tiles in sqlite_tiles.items()}
+    unlisted = {}
+    for (tx, ty), contribs in disk_contributors.items():
+        tile = (int(tx), int(ty))
+        extra = sorted({_contrib_key(c) for c in contribs if tile not in listed.get(_contrib_key(c), ())})
+        if extra:
+            unlisted[tile] = extra
+    return unlisted
 
 
 class WorldDatabase(VABC):
@@ -1188,15 +1236,22 @@ class WorldDatabase(VABC):
             If log is False then messages will print to stdout
         Returns
         -------
-        (tile_missing, tile_extra, contributor_missing)
-
+            (tile_missing, tile_extra, contributor_missing, contributor_extra)
+            All four are dictionaries keyed on (tx, ty) subtile.
+            tile_missing -- contributors in the subtile metadata.json that have no history (_000xx_.tif) entry
+            tile_extra -- contributors with a history entry that are not in the subtile metadata.json
+            contributor_missing -- contributors the sqlite included table lists for the subtile but that are not in its metadata.json
+            contributor_extra -- contributors with data in the subtile (metadata.json or history) that the sqlite included table
+                                 does not list for that subtile, either because the contributor is not in sqlite at all or because
+                                 its sqlite tile list doesn't include the subtile.  Typically left over from a removal that missed a subtile.
+                                 See remove_orphaned_contributors() to repair these.
         """
         # check each tile history for internal consistency - overall metadata vs the individual deltas
         tile_missing = {}
         tile_extra = {}
         contributor_missing = {}
-        contributor_extra = {}
         per_tile_contributors = {}
+        disk_contributors = {}  # everything with data in the subtile, from both the metadata.json and the history files
         for tx, ty, raster, meta in self.db.iterate_filled_tiles():
             tile_history = self.db.get_tile_history_by_index(tx, ty)
             missing, extra, duplicates, expected, actual = tile_history.validate()
@@ -1205,6 +1260,9 @@ class WorldDatabase(VABC):
             if extra:
                 tile_extra[(tx, ty)] = extra
             per_tile_contributors[(tx, ty)] = expected
+            # meant to capture every survey that has any data in a subtile - survey can show up in either two places, expected or actual
+            #barry's loop only read metadata.json, so a leftover survey w history file but no metadata.json would pass the check, union grabs wherever it is
+            disk_contributors[(tx, ty)] = set(expected).union(actual)
         # check each survey in the included list against the tiles that are listed to make sure they not are missing
         if not isinstance(log, bool):
             good_message = bad_message = log
@@ -1213,8 +1271,12 @@ class WorldDatabase(VABC):
             good_message = self.db.LOGGER.info
         else:
             good_message = bad_message = print
+        # symmetric difference between the sqlite included table and the subtile directories
+        # 1) sqlite -> disk - each survey in the included list should be in every subtile it lists
+        sqlite_tiles = {}
         for contrib in tqdm(self.included_ids.keys(), desc='Surveys', mininterval=.7, leave=False):
-            for tx, ty in self.included_ids[contrib].tiles:
+            sqlite_tiles[contrib] = self.included_ids[contrib].tiles
+            for tx, ty in sqlite_tiles[contrib]:  # prev self.included_ids[contrib].tiles
                 try:
                     if str(contrib) not in per_tile_contributors[(tx, ty)]:  # use str since tiles are using json and keys come back as strings
                         contributor_missing.setdefault((tx, ty), [])
@@ -1222,13 +1284,17 @@ class WorldDatabase(VABC):
                 except KeyError as e:
                     if not self.area_of_interest:  # if area of interest there are still some tiles being listed that are not in the AOI
                         raise e
-        for tx, ty, raster, meta in self.db.iterate_filled_tiles():
-            for contrib in meta['contributors'].keys():
-                try:
-                    self.included_ids[int(contrib)]
-                except KeyError:
-                    contributor_extra.setdefault(int(contrib), [])
-                    contributor_extra[int(contrib)].append((tx, ty))
+        # 2) disk -> sqllite - every survey w data in a subtile should be listed for that subtile in sqlite
+        contributor_extra = find_unlisted_contributors(sqlite_tiles, disk_contributors)
+
+        # barry's additions
+        # for tx, ty, raster, meta in self.db.iterate_filled_tiles():
+        #     for contrib in meta['contributors'].keys():
+        #         try:
+        #             self.included_ids[int(contrib)]
+        #         except KeyError:
+        #             contributor_extra.setdefault(int(contrib), [])
+        #             contributor_extra[int(contrib)].append((tx, ty))
 
         if tile_missing:
             bad_message("The following contributors are listed in the tile's metadata but don't have a delta in the commit history"
@@ -1245,10 +1311,20 @@ class WorldDatabase(VABC):
             for tile_xy, missing in contributor_missing.items():
                 bad_message(f"Based on the global insertion metadata, Tile {tile_xy} was missing contributors from the history {missing}")
         if contributor_extra:
-            bad_message("The following contributors are listed in the Tile's metadata.json but not in the world database metadata as included."
-                  "Most likely a remove happened and they were not fully removed.")
-            for contrib, tiles in contributor_extra.items():
-                bad_message(f"While not listed as included in the Bruty database, the subtile metadata.json shows contributor {contrib} was found in the following tiles {tiles}")
+            bad_message("The following contributors are listed in the Tile's metadata.json but not in the world database metadata as included for that Tile."
+                  "Most likely a remove happened and they were not fully removed. Use remove_orphaned_contributors() to repair.")
+            #regroup by contributor so the messages list each contributor once with all its tiles
+            extra_by_contrib = {}
+            for tile_xy, contribs in contributor_extra.items():
+                for contrib in contribs:
+                    extra_by_contrib.setdefault(contrib, []).append(tile_xy)
+            for contrib, tiles in extra_by_contrib.items():
+                if contrib not in sqlite_tiles:
+                    bad_message(f"While not listed as included in the Bruty database, the subtile metadata.json shows contributor {contrib} was found in the following tiles {tiles}")
+                else:
+                    # survey still in db so sqlite has a row for it, but whose data also turns up in a subtile that row doesn't list
+                    bad_message(f"While listed as included in the Bruty database, the subtile metadata.json shows contributor {contrib} was also found in the following tiles not listed for it {tiles}")
+
         if not tile_missing and not tile_extra and not contributor_missing and not contributor_extra:
             good_message("Global contributors match individual tiles and tiles are internally consistent too")
         return tile_missing, tile_extra, contributor_missing, contributor_extra
@@ -1400,7 +1476,7 @@ class WorldDatabase(VABC):
                 raise ValueError("Filename ends in csar which needs to be eported to a different format first")
         return data_modified
 
-    def _get_transformer(self, srs, override_epsg, path_to_survey_data, inv=False):
+    def _get_transformer(self, srs, override_epsg, path_to_survey_data, inv=False, refuse_geographic=False):
         try:
             epsg = get_epsg_or_wkt(srs)
         except Exception as e:
@@ -1413,6 +1489,11 @@ class WorldDatabase(VABC):
             if str(epsg) != str(override_epsg):
                 self.db.LOGGER.warning(f"override {epsg} with {override_epsg} in {path_to_survey_data}")
                 epsg = override_epsg
+
+        # geographic survey data refused for new inserts, needs to be delivered projected. raise here happens before any
+        # tiles are locked or anything is written, and combine.py records a bruty error as a failed insert.
+        if refuse_geographic and is_geographic_crs(epsg):
+            raise BrutyGeographicCRS(f"{path_to_survey_data} is in a geographic crs ({epsg}) which is not accepted, database is in epsg {self.db.epsg}")
         # fixme - do coordinate transforms correctly
         if inv:
             transformer = get_crs_transformer(self.db.epsg, epsg)
@@ -2182,8 +2263,11 @@ class WorldDatabase(VABC):
         if not isinstance(vr, bag.VRBag):
             vr = bag.VRBag(vr, mode='r')
         self.db.LOGGER.debug(f"insert VR bag {vr.filename}")
-
-        crs_transformer = self._get_transformer(vr.srs, override_epsg, vr.filename)
+        # force=False is new survey coming from combine.py
+        # force=True is survey that's already in the db being put back during removal or repair.
+        # refuse geographic data on new inserts (force=False)
+        # but allow reinserts (force=True) of surveys already in the db
+        crs_transformer = self._get_transformer(vr.srs, override_epsg, vr.filename, refuse_geographic=not force)
 
         # adjust for the VR returning center of supercells and not the edge.
         supercell_half_x = vr.cell_size_x / 2.0
@@ -2209,7 +2293,10 @@ class WorldDatabase(VABC):
             limit_to_tiles = self.limit_tiles_based_on_aoi(limit_to_tiles)
             data_modified = True
             # @todo adjust tile_list for area_of_interest
-            tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
+            # use the bounds transformed into the database crs, x1,y1,x2,y2 are in the survey's crs (vlab #161775)
+            minx, maxx, miny, maxy = bounds.GetEnvelope()
+            tile_list = self.db.get_tiles_indices(minx, miny, maxx, maxy)
+            #previously tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
             with AreaLock(tile_list, EXCLUSIVE | NON_BLOCKING, self.db.get_history_path_by_index) as lock:
                 if needs_processing:
                     self.start_survey_insertion(vr.filename, tile_list, contrib_id, transaction_id)
@@ -2345,7 +2432,7 @@ class WorldDatabase(VABC):
         drv = ds.GetDriver()
         driver_name = drv.ShortName
         geotransform = ds.GetGeoTransform()
-        crs_transformer = self._get_transformer(ds.GetSpatialRef(), override_epsg, path_to_survey_data)
+        crs_transformer = self._get_transformer(ds.GetSpatialRef(), override_epsg, path_to_survey_data, refuse_geographic=not force)
 
         x1, y1 = affine_center(0, 0, *geotransform)
         x2, y2 = affine_center(ds.RasterYSize, ds.RasterXSize, *geotransform)
@@ -2362,7 +2449,8 @@ class WorldDatabase(VABC):
         else:
             data_modified = True
             limit_to_tiles = self.limit_tiles_based_on_aoi(limit_to_tiles)
-            tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
+            minx, maxx, miny, maxy = bounds.GetEnvelope()
+            tile_list = self.db.get_tiles_indices(minx, miny, maxx, maxy)
             with AreaLock(tile_list, EXCLUSIVE | NON_BLOCKING, self.db.get_history_path_by_index) as lock:
                 if needs_processing:
                     self.start_survey_insertion(path_to_survey_data, tile_list, contrib_id, transaction_id)
@@ -2868,6 +2956,14 @@ class WorldDatabase(VABC):
         except KeyError:
             rec = self.included_ids[contributor]
         path_to_file, tile_list = rec.survey_path, rec.tiles
+        # older raster/vr inserts recorded started tiles in the survey's crs instead of the db crs (vlab #161775),
+        # so also use the tiles the data was actually written to (included) to make sure every affected tile is cleared.
+        try:
+            included_tiles = self.included_ids[contributor].tiles
+        except KeyError:
+            included_tiles = []
+        tile_list = sorted({(int(tx), int(ty)) for tx, ty in list(tile_list) + list(included_tiles)})
+
         self.db.LOGGER.debug(f"Trying to remove contributor {contributor} - try lock for:")
         self.db.LOGGER.debug(f"  path to file was {path_to_file} in tiles {tile_list}")
         # 1a) Lock all the tiles for write access
@@ -3166,6 +3262,39 @@ class WorldDatabase(VABC):
         # @TODO add+test multiprocessing capability like remove_and_recompute has
         if len(self.reinserts.unfinished_records()) > 0:
             self.reinsert_from_sqlite(comp_callback=compare_callback)
+
+    @log_calls
+    def remove_orphaned_contributors(self, compare_callback=None, contributor_extra=None, transaction_id=-1):
+        """ Remove data left in subtiles by contributors that the sqlite included table does not list for that subtile
+        (the contributor_extra result of validate())
+        this happens when a removal deletes the sqlite record but misses a subtile,
+        so remove_survey/remove_and_recompute can't be used as they rely on the sqlite tile lists.
+
+        each affected subtile is cleared and rebuilt from the surveys the sqlite included table lists for it, using repair_subtiles
+        The original survey files for the remaining contributors must still be accessible for the rebuild.
+
+
+        Parameters
+        ----------
+        compare_callback
+            The scoring callback used for inserting, needed to rebuild the subtiles in the correct order
+        contributor_extra
+            dict of {(tx, ty): [contributors]} as returned by validate().  If None then validate() is run to find them.
+        transaction_id
+
+        Returns
+        -------
+        set
+            the (tx, ty) subtiles that were rebuilt, empty if nothing needed to be done
+        """
+        if contributor_extra is None:
+            tile_missing, tile_extra, contributor_missing, contributor_extra = self.validate()
+        tx_ty = set(contributor_extra.keys())
+        if tx_ty:
+            self.db.LOGGER.info(f"Rebuilding {len(tx_ty)} subtiles to remove orphaned contributors {contributor_extra}")
+            self.repair_subtiles(tx_ty, compare_callback=compare_callback, transaction_id=transaction_id)
+        return tx_ty
+
 
     def revise_survey_path(self, existing_survey: (int, str), revised_path: str):
         """ This function will update the metadata and the sqlite database with the new path to the survey data.
