@@ -1312,7 +1312,7 @@ class WorldDatabase(VABC):
                 bad_message(f"Based on the global insertion metadata, Tile {tile_xy} was missing contributors from the history {missing}")
         if contributor_extra:
             bad_message("The following contributors are listed in the Tile's metadata.json but not in the world database metadata as included for that Tile."
-                  "Most likely a remove happened and they were not fully removed.")
+                  "Most likely a remove happened and they were not fully removed. Use remove_orphaned_contributors() to repair.")
             #regroup by contributor so the messages list each contributor once with all its tiles
             extra_by_contrib = {}
             for tile_xy, contribs in contributor_extra.items():
@@ -2451,7 +2451,6 @@ class WorldDatabase(VABC):
             limit_to_tiles = self.limit_tiles_based_on_aoi(limit_to_tiles)
             minx, maxx, miny, maxy = bounds.GetEnvelope()
             tile_list = self.db.get_tiles_indices(minx, miny, maxx, maxy)
-            # previously tile_list = self.db.get_tiles_indices(x1, y1, x2, y2)
             with AreaLock(tile_list, EXCLUSIVE | NON_BLOCKING, self.db.get_history_path_by_index) as lock:
                 if needs_processing:
                     self.start_survey_insertion(path_to_survey_data, tile_list, contrib_id, transaction_id)
